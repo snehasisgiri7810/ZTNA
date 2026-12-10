@@ -1,0 +1,423 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Verified ZeroGate user identity and RBAC approval profile (PII-isolated to owner and admin).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "employee", "contractor"]
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "mfaEnrolled": {
+          "type": "boolean"
+        },
+        "webauthnCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "approvalStatus",
+        "mfaEnrolled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted marker document granting admin privileges to a specific UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "ZtSessionRecord": {
+      "title": "ZtSessionRecord",
+      "description": "Zero Trust session telemetry mirror for authenticated user sessions.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authMethods": {
+          "type": "array",
+          "description": "Authentication methods verified for this session"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked", "expired"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "sessionId",
+        "uid",
+        "authMethods",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditEvent": {
+      "title": "AuditEvent",
+      "description": "Tamper-evident hash-chained authentication and security event.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["allow", "deny", "challenge"]
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "hash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "action", "outcome", "detail", "hash", "createdAt"]
+    },
+    "DeviceRecord": {
+      "title": "DeviceRecord",
+      "description": "Registered endpoint device and posture telemetry owned by user or managed by admin.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "postureScore": {
+          "type": "integer"
+        },
+        "trustLevel": {
+          "type": "string",
+          "enum": ["trusted", "conditional", "untrusted"]
+        },
+        "diskEncrypted": {
+          "type": "boolean"
+        },
+        "antivirusActive": {
+          "type": "boolean"
+        },
+        "patchLevel": {
+          "type": "string",
+          "enum": ["current", "behind_30d", "critical_outdated"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deviceId",
+        "userId",
+        "name",
+        "fingerprint",
+        "postureScore",
+        "trustLevel",
+        "diskEncrypted",
+        "antivirusActive",
+        "patchLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ZtPolicyRecord": {
+      "title": "ZtPolicyRecord",
+      "description": "Centralized Zero Trust policy rule managed exclusively by admins.",
+      "type": "object",
+      "properties": {
+        "policyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetScope": {
+          "type": "string",
+          "enum": ["global", "hr", "finance", "devops"]
+        },
+        "minPostureScore": {
+          "type": "integer"
+        },
+        "stepUpRiskThreshold": {
+          "type": "integer"
+        },
+        "denyRiskThreshold": {
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "policyId",
+        "name",
+        "targetScope",
+        "minPostureScore",
+        "stepUpRiskThreshold",
+        "denyRiskThreshold",
+        "enabled",
+        "updatedAt"
+      ]
+    },
+    "AppAccessRequestRecord": {
+      "title": "AppAccessRequestRecord",
+      "description": "Time-bound application entitlement request submitted by a user and decided by an admin.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appId": {
+          "type": "string",
+          "enum": ["hr", "finance", "devops"]
+        },
+        "durationHours": {
+          "type": "integer"
+        },
+        "justification": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 280
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "requestId",
+        "userId",
+        "appId",
+        "durationHours",
+        "justification",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ThreatAlertRecord": {
+      "title": "ThreatAlertRecord",
+      "description": "Security operations threat alert generated by anomaly, brute-force, DLP, DNS, firewall, or posture engines.",
+      "type": "object",
+      "properties": {
+        "alertId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "brute_force",
+            "impossible_travel",
+            "unusual_access",
+            "dlp_violation",
+            "dns_blocked",
+            "firewall_blocked",
+            "posture_compromise"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 140
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "acknowledged", "resolved"]
+        },
+        "detectedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "alertId",
+        "category",
+        "severity",
+        "title",
+        "status",
+        "detectedAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User identity profiles isolated to owner and admin."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Server/Admin-only marker collection identifying ZeroGate admins."
+    },
+    "/ztSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ZtSessionRecord" },
+      "description": "Zero Trust session records owned by the authenticated user."
+    },
+    "/auditEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AuditEvent" },
+      "description": "Append-only security audit events readable by owner or admin."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceRecord" },
+      "description": "Registered devices and posture scores owned by user or readable by admin."
+    },
+    "/ztPolicies/{policyId}": {
+      "schema": { "$ref": "#/entities/ZtPolicyRecord" },
+      "description": "Centralized Zero Trust policies readable by verified users, writable only by admin."
+    },
+    "/appAccessRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/AppAccessRequestRecord" },
+      "description": "Application access requests isolated to requester and admins."
+    },
+    "/threatAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/ThreatAlertRecord" },
+      "description": "Security operations threat alerts readable by owner or admin and triaged by admins."
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "ZeroGate",
+  "description": "Full-stack Zero Trust Network Access (ZTNA) prototype with server-side Policy Enforcement Point, MFA, device posture, application proxy, and security operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

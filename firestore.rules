@@ -1,0 +1,365 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'asisgiri25@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'approvalStatus', 'mfaEnrolled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'department', 'approvalStatus', 'mfaEnrolled', 'webauthnCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['admin', 'employee', 'contractor']
+        && (!('department' in data) || (data.department is string && data.department.size() <= 80))
+        && data.approvalStatus in ['pending', 'approved', 'rejected']
+        && data.mfaEnrolled is bool
+        && (!('webauthnCount' in data) || (data.webauthnCount is int && data.webauthnCount >= 0 && data.webauthnCount <= 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'grantedAt'])
+        && isValidId(data.uid)
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidZtSession(data) {
+      return data.keys().hasAll(['sessionId', 'uid', 'authMethods', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sessionId', 'uid', 'authMethods', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.sessionId)
+        && isValidId(data.uid)
+        && data.authMethods is list
+        && data.authMethods.size() >= 1
+        && data.authMethods.size() <= 5
+        && data.authMethods[0] is string
+        && data.authMethods[0].size() <= 32
+        && data.status in ['active', 'revoked', 'expired']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditEvent(data) {
+      return data.keys().hasAll(['uid', 'action', 'outcome', 'detail', 'hash', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'action', 'outcome', 'detail', 'hash', 'createdAt'])
+        && isValidId(data.uid)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.outcome in ['allow', 'deny', 'challenge']
+        && data.detail is string && data.detail.size() <= 300
+        && data.hash is string && data.hash.size() == 64
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDeviceRecord(data) {
+      return data.keys().hasAll([
+          'deviceId', 'userId', 'name', 'fingerprint', 'postureScore',
+          'trustLevel', 'diskEncrypted', 'antivirusActive', 'patchLevel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'deviceId', 'userId', 'name', 'fingerprint', 'postureScore',
+          'trustLevel', 'diskEncrypted', 'antivirusActive', 'patchLevel', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.deviceId)
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.fingerprint is string && data.fingerprint.size() >= 1 && data.fingerprint.size() <= 64
+        && data.postureScore is int && data.postureScore >= 0 && data.postureScore <= 100
+        && data.trustLevel in ['trusted', 'conditional', 'untrusted']
+        && data.diskEncrypted is bool
+        && data.antivirusActive is bool
+        && data.patchLevel in ['current', 'behind_30d', 'critical_outdated']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidZtPolicyRecord(data) {
+      return data.keys().hasAll([
+          'policyId', 'name', 'targetScope', 'minPostureScore',
+          'stepUpRiskThreshold', 'denyRiskThreshold', 'enabled', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'policyId', 'name', 'targetScope', 'minPostureScore',
+          'stepUpRiskThreshold', 'denyRiskThreshold', 'enabled', 'updatedAt'
+        ])
+        && isValidId(data.policyId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.targetScope in ['global', 'hr', 'finance', 'devops']
+        && data.minPostureScore is int && data.minPostureScore >= 0 && data.minPostureScore <= 100
+        && data.stepUpRiskThreshold is int && data.stepUpRiskThreshold >= 5 && data.stepUpRiskThreshold <= 95
+        && data.denyRiskThreshold is int && data.denyRiskThreshold >= 10 && data.denyRiskThreshold <= 100
+        && data.enabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppAccessRequest(data) {
+      return data.keys().hasAll([
+          'requestId', 'userId', 'appId', 'durationHours', 'justification', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'userId', 'appId', 'durationHours', 'justification', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.requestId)
+        && isValidId(data.userId)
+        && data.appId in ['hr', 'finance', 'devops']
+        && data.durationHours is int && data.durationHours >= 1 && data.durationHours <= 168
+        && data.justification is string && data.justification.size() >= 8 && data.justification.size() <= 280
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(userId)
+        && isEmailVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (incoming().role == 'contractor' && incoming().approvalStatus == 'pending')
+        );
+
+      allow update: if isValidId(userId)
+        && isEmailVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'role', 'department', 'approvalStatus', 'mfaEnrolled', 'webauthnCount', 'updatedAt'
+          ])) ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().approvalStatus == existing().approvalStatus
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'department', 'mfaEnrolled', 'webauthnCount', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminMarker(incoming())
+        && incoming().uid == userId
+        && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /ztSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        (isSignedIn() && existing().uid == request.auth.uid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(sessionId)
+        && isEmailVerified()
+        && isValidZtSession(incoming())
+        && incoming().sessionId == sessionId
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(sessionId)
+        && isEmailVerified()
+        && isValidZtSession(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(existing().uid)
+            && existing().status == 'active'
+            && incoming().status in ['revoked', 'expired']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /auditEvents/{eventId} {
+      allow get: if isValidId(eventId) && (
+        (isSignedIn() && existing().uid == request.auth.uid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(eventId)
+        && isEmailVerified()
+        && isValidAuditEvent(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && (
+        (isSignedIn() && existing().userId == request.auth.uid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(deviceId)
+        && isEmailVerified()
+        && isValidDeviceRecord(incoming())
+        && incoming().deviceId == deviceId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(deviceId)
+        && isEmailVerified()
+        && isValidDeviceRecord(incoming())
+        && incoming().deviceId == existing().deviceId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isOwner(existing().userId) || isAdmin());
+
+      allow delete: if isValidId(deviceId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    match /ztPolicies/{policyId} {
+      allow get: if isValidId(policyId) && isEmailVerified();
+      allow list: if isEmailVerified();
+
+      allow create: if isValidId(policyId)
+        && isAdmin()
+        && isValidZtPolicyRecord(incoming())
+        && incoming().policyId == policyId
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(policyId)
+        && isAdmin()
+        && isValidZtPolicyRecord(incoming())
+        && incoming().policyId == existing().policyId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(policyId) && isAdmin();
+    }
+
+    match /appAccessRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        (isSignedIn() && existing().userId == request.auth.uid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(requestId)
+        && isEmailVerified()
+        && isValidAppAccessRequest(incoming())
+        && incoming().requestId == requestId
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(requestId)
+        && isAdmin()
+        && isValidAppAccessRequest(incoming())
+        && incoming().requestId == existing().requestId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    function isValidThreatAlert(data) {
+      return data.keys().hasAll([
+          'alertId', 'category', 'severity', 'title', 'status', 'detectedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'alertId', 'category', 'severity', 'title', 'userId', 'status', 'detectedAt', 'updatedAt'
+        ])
+        && isValidId(data.alertId)
+        && data.category in ['brute_force', 'impossible_travel', 'unusual_access', 'dlp_violation', 'dns_blocked', 'firewall_blocked', 'posture_compromise']
+        && data.severity in ['low', 'medium', 'high', 'critical']
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 140
+        && (!('userId' in data) || isValidId(data.userId))
+        && data.status in ['open', 'acknowledged', 'resolved']
+        && data.detectedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /threatAlerts/{alertId} {
+      allow get: if isValidId(alertId) && (
+        isAdmin() || (isSignedIn() && 'userId' in existing() && existing().userId == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() || resource.data.userId == request.auth.uid
+      );
+
+      allow create: if isValidId(alertId)
+        && isAdmin()
+        && isValidThreatAlert(incoming())
+        && incoming().alertId == alertId
+        && incoming().status == 'open'
+        && incoming().detectedAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(alertId)
+        && isAdmin()
+        && isValidThreatAlert(incoming())
+        && incoming().alertId == existing().alertId
+        && incoming().detectedAt == existing().detectedAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(alertId) && isAdmin();
+    }
+  }
+}
