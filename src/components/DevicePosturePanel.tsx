@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Laptop, ShieldAlert, ShieldCheck, RefreshCw } from 'lucide-react';
+import { ClipboardCheck, Laptop, ShieldAlert, ShieldCheck, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { detectBrowserEnvironment } from '../utils/deviceFingerprint';
+import { DevicePostureCheckModal } from './DevicePostureCheckModal';
 import type { DevicePosture, PatchLevel, RegisteredDevice } from '../../shared/types';
 
 interface DevicePosturePanelProps {
@@ -22,6 +23,7 @@ export function DevicePosturePanel({
   onStatus,
 }: DevicePosturePanelProps) {
   const [busy, setBusy] = useState(false);
+  const [checkModalOpen, setCheckModalOpen] = useState(false);
   const detected = detectBrowserEnvironment();
   const activeDevice = devices.find((d) => d.id === selectedDeviceId) || devices[0] || null;
 
@@ -71,15 +73,28 @@ export function DevicePosturePanel({
             Fingerprint: <span className="font-mono text-slate-900">{detected.fingerprint}</span>
           </p>
         </div>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={handleRegisterCurrentBrowser}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
-        >
-          <Laptop className="w-3.5 h-3.5" aria-hidden="true" />
-          Register Current Browser Device
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {activeDevice && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setCheckModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap"
+            >
+              <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              Advanced Posture Check
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleRegisterCurrentBrowser}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Laptop className="w-3.5 h-3.5" aria-hidden="true" />
+            Register Current Browser Device
+          </button>
+        </div>
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -153,15 +168,25 @@ export function DevicePosturePanel({
 
           {activeDevice && (
             <div className="border-t border-slate-200 pt-4 space-y-2.5">
-              <div className="flex items-center gap-2">
-                {activeDevice.trustLevel === 'trusted' ? (
-                  <ShieldCheck className="w-4 h-4 text-green-700" aria-hidden="true" />
-                ) : (
-                  <ShieldAlert className="w-4 h-4 text-amber-700" aria-hidden="true" />
-                )}
-                <h3 className="text-xs font-semibold text-slate-900">
-                  Posture Assessment Findings ({activeDevice.postureScore}/100)
-                </h3>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {activeDevice.trustLevel === 'trusted' ? (
+                    <ShieldCheck className="w-4 h-4 text-green-700" aria-hidden="true" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                  )}
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Posture Assessment Findings ({activeDevice.postureScore}/100)
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setCheckModalOpen(true)}
+                  className="text-xs font-semibold text-teal-800 hover:underline whitespace-nowrap"
+                >
+                  Inspect &amp; Verify →
+                </button>
               </div>
               <ul className="space-y-1 text-xs text-slate-600">
                 {activeDevice.findings.map((finding) => (
@@ -335,6 +360,14 @@ export function DevicePosturePanel({
           )}
         </section>
       </div>
+
+      <DevicePostureCheckModal
+        open={checkModalOpen}
+        device={activeDevice}
+        busy={busy}
+        onClose={() => setCheckModalOpen(false)}
+        onApplyPosture={handlePatchPosture}
+      />
     </div>
   );
 }

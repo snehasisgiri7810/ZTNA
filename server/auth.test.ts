@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { ZeroGateAuthStore } from './authStore';
 import {
@@ -581,6 +584,115 @@ test('Interactive Attack Simulator incremental brute force, travel anomaly, and 
 
   assert.equal(store.verifyAuditChain().valid, true);
 });
+
+test('Phase 5 durable snapshot persistence and live event subscription work across store restarts', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerogate-persist-test-'));
+  const snapshotPath = path.join(tempDir, 'state.json');
+
+  try {
+    const store1 = new ZeroGateAuthStore({ persistenceFilePath: snapshotPath });
+    const receivedTypes: string[] = [];
+    const unsubscribe = store1.subscribeEvents((evt) => {
+      receivedTypes.push(evt.type);
+    });
+
+    const loginChallenge = store1.loginWithPassword({
+      email: 'admin@zerogate.io',
+      password: 'ZeroGate!Admin2026',
+      ipAddress: '10.0.0.5',
+      userAgent: 'TestAgent',
+    });
+    const code = computeTotp('JBSWY3DPEHPK3PXP');
+    const authed = store1.verifyTotpChallenge({
+      challengeToken: loginChallenge.challengeToken!,
+      code,
+      ipAddress: '10.0.0.5',
+      userAgent: 'TestAgent',
+    });
+    assert.equal(authed.status, 'authenticated');
+    const check = store1.validateSession(authed.token!);
+    assert.equal(check.ok, true);
+    if (!check.ok) return;
+
+    const updatedPol = store1.updatePolicy(
+      'pol_finance_core',
+      check.user,
+      { minPostureScore: 92 },
+      '10.0.0.5',
+    );
+    assert.equal(updatedPol?.minPostureScore, 92);
+
+    store1.revokeSession(check.session.id, check.user.id, 'Unit test revoke', '10.0.0.5');
+    unsubscribe();
+    store1.persistNow();
+
+    assert.equal(receivedTypes.includes('policy_updated'), true);
+    assert.equal(receivedTypes.includes('session_revoked'), true);
+    assert.equal(receivedTypes.includes('audit'), true);
+
+    // Reload into a brand-new ZeroGateAuthStore instance
+    const store2 = new ZeroGateAuthStore({ persistenceFilePath: snapshotPath });
+    const reloadedPolicy = store2.getPolicies().find((p) => p.id === 'pol_finance_core');
+    assert.equal(reloadedPolicy?.minPostureScore, 92);
+    assert.equal(store2.verifyAuditChain().valid, true);
+    const recheck = store2.validateSession(authed.token!);
+    assert.equal(recheck.ok, false);
+    if (!recheck.ok) {
+      assert.equal(recheck.code, 'SESSION_REVOKED');
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 6 analytics overview aggregates access requests, policy violations, and live trust trends', () => {
+  const store = new ZeroGateAuthStore('unit-test-analytics-secret');
+
+  const adminLogin = store.loginWithPassword({
+    email: 'admin@zerogate.io',
+    password: 'ZeroGate!Admin2026',
+    ipAddress: '10.0.0.10',
+    userAgent: 'AnalyticsTest',
+  });
+  const adminOtp = store.getDemoTotpPreview({ challengeToken: adminLogin.challengeToken });
+  const adminAuthed = store.verifyTotpChallenge({
+    challengeToken: adminLogin.challengeToken!,
+    code: adminOtp!.code,
+    ipAddress: '10.0.0.10',
+    userAgent: 'AnalyticsTest',
+  });
+  const adminCheck = store.validateSession(adminAuthed.token!);
+  assert.equal(adminCheck.ok, true);
+  if (!adminCheck.ok) return;
+
+  const initial7d = store.getAnalyticsOverview(adminCheck.user, '7d');
+  assert.equal(initial7d.range, '7d');
+  assert.ok(initial7d.trustTrend.length >= 5);
+  assert.equal(initial7d.appAccessBreakdown.length, 3);
+  assert.ok(initial7d.summary.totalAppRequests >= 1);
+  assert.ok(initial7d.summary.totalPolicyViolations > 0);
+
+  const range30d = store.getAnalyticsOverview(adminCheck.user, '30d');
+  assert.ok(range30d.trustTrend.length >= initial7d.trustTrend.length);
+
+  // Trigger a live posture drop & PEP evaluation -> updates trust trend and violation log
+  const devices = store.getAllDevicesForAdmin();
+  const targetDevice = devices[0];
+  assert.ok(targetDevice);
+  store.updateDevicePosture({
+    deviceId: targetDevice.id,
+    actorUser: adminCheck.user,
+    posturePatch: { diskEncrypted: false, patchLevel: 'critical_outdated' },
+    ipAddress: '10.0.0.10',
+  });
+
+  const updated7d = store.getAnalyticsOverview(adminCheck.user, '7d');
+  assert.ok(updated7d.trustTrend.length >= initial7d.trustTrend.length + 1);
+  assert.ok(updated7d.summary.totalPolicyViolations > initial7d.summary.totalPolicyViolations);
+  assert.ok(updated7d.recentViolations.some((v) => v.source === 'ENDPOINT_AGENT_POSTURE_UPDATED'));
+});
+
+
 
 
 

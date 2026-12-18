@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
+  BarChart3,
   Shield,
   KeyRound,
   Clock,
@@ -18,8 +20,11 @@ import {
   Network,
   Siren,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, subscribeToLiveEvents } from '../api/client';
+import { syncWorkspaceToFirestore, type FirestoreSyncSummary } from '../firebase';
 import { createPasskeyCredential } from '../utils/webauthn';
+import { AnalyticsDashboardPanel } from './AnalyticsDashboardPanel';
+import { OverviewDashboardPanel } from './OverviewDashboardPanel';
 import { DevicePosturePanel } from './DevicePosturePanel';
 import { PolicyEnforcementPanel } from './PolicyEnforcementPanel';
 import { AppPortalPanel } from './AppPortalPanel';
@@ -28,11 +33,13 @@ import { AttackSimulatorPanel } from './AttackSimulatorPanel';
 import { ArchitectureDiagramModal } from './ArchitectureDiagramModal';
 import type {
   AuditEventRecord,
+  PersistenceStatus,
   PolicyEvaluationResult,
   PublicUser,
   RegisteredDevice,
   TotpSetupResponse,
   UserRole,
+  ZeroGateLiveEvent,
   ZeroGateSession,
   ZeroTrustPolicy,
 } from '../../shared/types';
@@ -43,7 +50,18 @@ interface Phase1WorkspaceProps {
   onSignOut: (reason?: string) => void;
 }
 
-type SectionKey = 'identity' | 'devices' | 'policies' | 'portal' | 'secops' | 'simulator' | 'sessions' | 'approvals' | 'audit';
+type SectionKey =
+  | 'overview'
+  | 'analytics'
+  | 'identity'
+  | 'devices'
+  | 'policies'
+  | 'portal'
+  | 'secops'
+  | 'simulator'
+  | 'sessions'
+  | 'approvals'
+  | 'audit';
 
 function formatCountdown(ms: number): string {
   if (ms <= 0) return '00:00';
@@ -58,7 +76,7 @@ function formatCountdown(ms: number): string {
 }
 
 export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phase1WorkspaceProps) {
-  const [section, setSection] = useState<SectionKey>('identity');
+  const [section, setSection] = useState<SectionKey>('overview');
   const [user, setUser] = useState<PublicUser>(initialUser);
   const [currentSession, setCurrentSession] = useState<ZeroGateSession>(initialSession);
   const [sessions, setSessions] = useState<ZeroGateSession[]>([initialSession]);
@@ -72,6 +90,10 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [policies, setPolicies] = useState<ZeroTrustPolicy[]>([]);
   const [lastEvaluation, setLastEvaluation] = useState<PolicyEvaluationResult | null>(null);
+  const [persistence, setPersistence] = useState<PersistenceStatus | null>(null);
+  const [liveEvents, setLiveEvents] = useState<ZeroGateLiveEvent[]>([]);
+  const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
+  const [firestoreSync, setFirestoreSync] = useState<FirestoreSyncSummary | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -82,6 +104,11 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
   const [totpSetup, setTotpSetup] = useState<TotpSetupResponse | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [passkeyLabel, setPasskeyLabel] = useState('Workstation Passkey');
+
+  const onSignOutRef = useRef(onSignOut);
+  onSignOutRef.current = onSignOut;
+  const sessionIdRef = useRef(currentSession.id);
+  sessionIdRef.current = currentSession.id;
 
   const refreshState = useCallback(async (peek = false) => {
     try {
@@ -94,6 +121,20 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
       setLastEvaluation(data.lastEvaluation || null);
       setAuditLogs(data.auditLogs);
       setAuditChain(data.auditChain);
+      setPersistence(data.persistence || null);
+      if (Array.isArray(data.liveEvents) && data.liveEvents.length > 0) {
+        setLiveEvents((prev) => {
+          const seen = new Set(prev.map((e) => e.id));
+          const merged = [...prev];
+          for (const evt of data.liveEvents) {
+            if (!seen.has(evt.id)) {
+              merged.push(evt);
+              seen.add(evt.id);
+            }
+          }
+          return merged.sort((a, b) => b.timestamp - a.timestamp).slice(0, 60);
+        });
+      }
       if (data.user.role === 'admin') {
         const adminRes = await api.adminGetUsers();
         setManagedUsers(adminRes.users);
@@ -108,9 +149,78 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
   }, [refreshState]);
 
   useEffect(() => {
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeToLiveEvents(
+      (evt) => {
+        if (evt.type === 'session_revoked' && evt.sessionId === sessionIdRef.current) {
+          onSignOutRef.current(evt.detail || 'Your session was revoked immediately by Zero Trust policy.');
+          return;
+        }
+        setLiveEvents((prev) => [evt, ...prev.filter((e) => e.id !== evt.id)].slice(0, 60));
+        if (
+          evt.type === 'alert' ||
+          evt.type === 'policy_updated' ||
+          evt.type === 'posture_updated' ||
+          evt.type === 'access_request'
+        ) {
+          if (refreshTimer) clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(() => {
+            void refreshState(true);
+          }, 250);
+        }
+      },
+      (status) => setStreamStatus(status),
+    );
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      unsubscribe();
+    };
+  }, [refreshState]);
+
+  useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  async function handleSyncFirestore() {
+    setErrorMessage(null);
+    try {
+      let alertsForSync: Array<{
+        id: string;
+        category: string;
+        severity: 'low' | 'medium' | 'high' | 'critical';
+        title: string;
+        status: 'open' | 'acknowledged' | 'resolved';
+      }> = [];
+      if (user.role === 'admin') {
+        const secops = await api.getSecOpsOverview();
+        alertsForSync = secops.alerts;
+      }
+      const summary = await syncWorkspaceToFirestore({
+        devices,
+        policies,
+        alerts: alertsForSync,
+        isAdmin: user.role === 'admin',
+        zgUserId: user.id,
+      });
+      setFirestoreSync(summary);
+      setStatusMessage(summary.detail);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Firestore sync failed.');
+    }
+  }
+
+  async function handleResetBaseline() {
+    setErrorMessage(null);
+    try {
+      const res = await api.resetBaseline();
+      setPersistence(res.persistence);
+      setStatusMessage(res.message);
+      await refreshState(true);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Baseline reset failed.');
+    }
+  }
 
   async function handleStartTotpEnrollment() {
     setErrorMessage(null);
@@ -285,6 +395,8 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
   const pendingApprovalsCount = managedUsers.filter((u) => u.approvalStatus === 'pending').length;
 
   const navItems: Array<{ key: SectionKey; label: string; icon: typeof Shield; adminOnly?: boolean }> = [
+    { key: 'overview', label: 'Overview & Live Feed', icon: Activity },
+    { key: 'analytics', label: 'Analytics & Trends', icon: BarChart3 },
     { key: 'identity', label: 'Identity & MFA', icon: KeyRound },
     { key: 'devices', label: 'Device & Posture', icon: Laptop },
     { key: 'policies', label: 'Policies & PEP', icon: SlidersHorizontal },
@@ -297,6 +409,8 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
   ];
 
   const sectionTitles: Record<SectionKey, string> = {
+    overview: 'Zero Trust Executive Overview & Live Telemetry',
+    analytics: 'Zero Trust Analytics, Policy Violations & Trust Trends',
     identity: 'Identity & Multi-Factor Credentials',
     devices: 'Device Registration, Posture & Endpoint Security Agent',
     policies: 'Zero Trust Policy Engine, Risk Score & Enforcement Point',
@@ -420,6 +534,32 @@ export function Phase1Workspace({ initialUser, initialSession, onSignOut }: Phas
                 Dismiss
               </button>
             </div>
+          )}
+
+          {section === 'overview' && (
+            <OverviewDashboardPanel
+              user={user}
+              currentSession={currentSession}
+              devices={devices}
+              policies={policies}
+              lastEvaluation={lastEvaluation}
+              auditChain={auditChain}
+              persistence={persistence}
+              liveEvents={liveEvents}
+              streamStatus={streamStatus}
+              firestoreSync={firestoreSync}
+              onSyncFirestore={handleSyncFirestore}
+              onResetBaseline={handleResetBaseline}
+              onJumpSection={(target) => setSection(target)}
+            />
+          )}
+
+          {section === 'analytics' && (
+            <AnalyticsDashboardPanel
+              refreshSignal={auditChain.totalRecords}
+              onJumpSection={(target) => setSection(target)}
+              onError={(msg) => setErrorMessage(msg)}
+            />
           )}
 
           {section === 'identity' && (

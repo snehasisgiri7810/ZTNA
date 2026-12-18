@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AccessContext,
   AdminFleetSummary,
+  AnalyticsOverviewResponse,
+  AnalyticsTimeRange,
   AppAccessRequest,
+  AppAccessStatItem,
   ApprovalStatus,
   AttackScenarioType,
   AttackSimulationResult,
@@ -25,10 +30,14 @@ import type {
   HrPtoRequest,
   InternalAppDescriptor,
   InternalAppId,
+  PersistenceStatus,
   PolicyEvaluationResult,
   PolicyScope,
+  PolicyViolationCategoryItem,
+  PolicyViolationSeriesPoint,
   ProxiedAppResponse,
   PublicUser,
+  RecentViolationItem,
   RegisteredDevice,
   SecOpsOverviewResponse,
   SecureTunnelState,
@@ -37,9 +46,11 @@ import type {
   ThreatAlert,
   ThreatCategory,
   ThreatSeverity,
+  TrustTrendPoint,
   UserRole,
   UserSecurityNotification,
   WebAuthnCredentialRecord,
+  ZeroGateLiveEvent,
   ZeroGateSession,
   ZeroTrustPolicy,
 } from '../shared/types';
@@ -130,16 +141,45 @@ export class ZeroGateAuthStore {
   private lastGeoByUserId = new Map<string, { country: string; seenAt: number }>();
   private lastSimulatedContextByUserId = new Map<string, AccessContext>();
   private dlpBlockedCount = 0;
+  private readonly persistenceFilePath?: string;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSavedAt: number | null = null;
+  private suppressPersist = false;
+  private eventListeners = new Set<(event: ZeroGateLiveEvent) => void>();
+  private liveEvents: ZeroGateLiveEvent[] = [];
+  private trustHistory: TrustTrendPoint[] = [];
 
-  constructor(signingSecret?: string) {
+  constructor(signingSecretOrOptions?: string | { signingSecret?: string; persistenceFilePath?: string }) {
+    const opts =
+      typeof signingSecretOrOptions === 'string'
+        ? { signingSecret: signingSecretOrOptions }
+        : signingSecretOrOptions || {};
+    this.persistenceFilePath = opts.persistenceFilePath;
+    const loaded = this.persistenceFilePath ? this.tryLoadSnapshot(this.persistenceFilePath) : null;
     this.signingSecret =
-      signingSecret ||
+      opts.signingSecret ||
       process.env.ZEROGATE_SESSION_SECRET ||
+      (typeof loaded?.signingSecret === 'string' ? loaded.signingSecret : undefined) ||
       crypto.randomBytes(32).toString('hex');
-    this.seedDemoAccounts();
-    this.seedDevicesAndPolicies();
-    this.seedPortalAppsAndDemoData();
-    this.seedSecOpsControls();
+
+    if (loaded) {
+      this.hydrateFromSnapshot(loaded);
+    } else {
+      this.seedBaselineState();
+      this.persistNow();
+    }
+  }
+
+  private seedBaselineState() {
+    this.suppressPersist = true;
+    try {
+      this.seedDemoAccounts();
+      this.seedDevicesAndPolicies();
+      this.seedPortalAppsAndDemoData();
+      this.seedSecOpsControls();
+    } finally {
+      this.suppressPersist = false;
+    }
   }
 
   private seedDemoAccounts() {
@@ -284,6 +324,17 @@ export class ZeroGateAuthStore {
     };
     this.lastAuditHash = hash;
     this.auditLogs.push(record);
+    this.emitLiveEvent({
+      type: 'audit',
+      timestamp: nowMs,
+      userId,
+      severity: outcome === 'deny' ? 'high' : outcome === 'challenge' ? 'medium' : 'low',
+      outcome,
+      title: action.replace(/_/g, ' '),
+      detail,
+      action,
+    });
+    this.schedulePersist();
     return record;
   }
 
@@ -1093,21 +1144,45 @@ export class ZeroGateAuthStore {
     if (!session) return false;
     session.status = 'revoked';
     session.revokeReason = reason;
+    this.emitLiveEvent({
+      type: 'session_revoked',
+      timestamp: Date.now(),
+      userId: session.userId,
+      sessionId: session.id,
+      severity: 'critical',
+      outcome: 'deny',
+      title: 'Session Revoked',
+      detail: reason,
+    });
     this.recordAudit(actorUserId, session.userEmail, 'SESSION_REVOKED', 'deny', `Session ${sessionId} revoked: ${reason}`, ipAddress);
     return true;
   }
 
   public revokeOtherSessions(userId: string, keepSessionId: string, ipAddress: string): number {
     let count = 0;
+    const revokedIds: string[] = [];
     for (const session of this.sessionsById.values()) {
       if (session.userId === userId && session.id !== keepSessionId && session.status === 'active') {
         session.status = 'revoked';
         session.revokeReason = 'Revoked all other sessions by user.';
+        revokedIds.push(session.id);
         count += 1;
       }
     }
     if (count > 0) {
       const user = this.usersById.get(userId);
+      for (const sid of revokedIds) {
+        this.emitLiveEvent({
+          type: 'session_revoked',
+          timestamp: Date.now(),
+          userId,
+          sessionId: sid,
+          severity: 'medium',
+          outcome: 'deny',
+          title: 'Session Revoked',
+          detail: 'Revoked all other sessions by user.',
+        });
+      }
       this.recordAudit(userId, user?.email || userId, 'SESSIONS_BULK_REVOKED', 'deny', `Revoked ${count} other active session(s).`, ipAddress);
     }
     return count;
@@ -1445,6 +1520,18 @@ export class ZeroGateAuthStore {
       now,
     );
 
+    this.emitLiveEvent({
+      type: 'posture_updated',
+      timestamp: now,
+      userId: device.userId,
+      severity: assessed.trustLevel === 'untrusted' ? 'high' : assessed.trustLevel === 'conditional' ? 'medium' : 'low',
+      outcome: assessed.trustLevel === 'untrusted' ? 'deny' : 'allow',
+      title: `Posture ${assessed.trustLevel.toUpperCase()}`,
+      detail: `${device.name}: ${assessed.postureScore}/100`,
+    });
+
+    this.appendTrustSnapshot('posture', `${device.name} (${assessed.postureScore}/100)`, undefined, now);
+
     return device;
   }
 
@@ -1469,6 +1556,15 @@ export class ZeroGateAuthStore {
       updatedAt: nowMs,
     };
     this.policiesById.set(policyId, updated);
+    this.emitLiveEvent({
+      type: 'policy_updated',
+      timestamp: nowMs,
+      userId: adminUser.id,
+      severity: 'low',
+      outcome: 'allow',
+      title: `Policy Updated: ${updated.name}`,
+      detail: `minPosture=${updated.minPostureScore}, stepUp=${updated.stepUpRiskThreshold}, deny=${updated.denyRiskThreshold}`,
+    });
     this.recordAudit(
       adminUser.id,
       adminUser.email,
@@ -1577,6 +1673,17 @@ export class ZeroGateAuthStore {
     if (result.revokedSession && params.autoRevokeOnDeny !== false) {
       params.session.status = 'revoked';
       params.session.revokeReason = `Dynamic Zero Trust revocation: risk score ${result.riskScore}/100 under ${policy.name}.`;
+      this.emitLiveEvent({
+        type: 'session_revoked',
+        timestamp: now,
+        userId: params.user.id,
+        sessionId: params.session.id,
+        severity: 'critical',
+        outcome: 'deny',
+        title: 'Dynamic Session Revocation',
+        detail: params.session.revokeReason,
+        riskScore: result.riskScore,
+      });
       this.recordAudit(
         params.user.id,
         params.user.email,
@@ -1608,6 +1715,12 @@ export class ZeroGateAuthStore {
     }
 
     this.lastEvaluationBySession.set(params.session.id, result);
+    this.appendTrustSnapshot(
+      'pep',
+      `${policy.name}: ${result.decision.toUpperCase()}`,
+      result.riskScore,
+      now,
+    );
     return result;
   }
 
@@ -2109,6 +2222,12 @@ export class ZeroGateAuthStore {
 
     params.session.lastRiskScore = evaluation.riskScore;
     this.lastEvaluationBySession.set(params.session.id, evaluation);
+    this.appendTrustSnapshot(
+      'proxy',
+      `${app.name}: ${evaluation.decision.toUpperCase()}`,
+      evaluation.riskScore,
+      now,
+    );
 
     if (evaluation.decision === 'deny') {
       if (evaluation.revokedSession) {
@@ -2332,6 +2451,8 @@ export class ZeroGateAuthStore {
       timestamp: now - 18 * 60_000,
       read: false,
     });
+
+    this.seedTrustHistoryBaseline(now);
   }
 
   private pushUserNotification(
@@ -2389,6 +2510,17 @@ export class ZeroGateAuthStore {
     if (params.userId) {
       this.pushUserNotification(params.userId, params.severity, params.category, params.title, params.detail, now);
     }
+    this.emitLiveEvent({
+      type: 'alert',
+      timestamp: now,
+      userId: params.userId,
+      severity: params.severity,
+      outcome: 'deny',
+      title: params.title,
+      detail: params.detail,
+      riskScore: params.riskScore,
+    });
+    this.schedulePersist();
     return alert;
   }
 
@@ -2664,6 +2796,347 @@ export class ZeroGateAuthStore {
         averageRiskScore: avgRisk,
       },
       userNotifications: this.userNotifications.filter((n) => n.userId === user.id).slice(0, 25),
+    };
+  }
+
+  private formatTrendLabel(ts: number, range: AnalyticsTimeRange): string {
+    const d = new Date(ts);
+    if (range === '24h') {
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+
+  private computeFleetAverages(riskOverride?: number): {
+    postureAvg: number;
+    riskAvg: number;
+    fleetTrustScore: number;
+  } {
+    const devices = Array.from(this.devicesById.values());
+    const postureAvg =
+      devices.length > 0
+        ? Math.round(devices.reduce((acc, d) => acc + d.postureScore, 0) / devices.length)
+        : 85;
+    const activeSessions = Array.from(this.sessionsById.values()).filter((s) => s.status === 'active');
+    const computedSessionRisk =
+      activeSessions.length > 0
+        ? Math.round(
+            activeSessions.reduce((acc, s) => acc + (s.lastRiskScore ?? 12), 0) / activeSessions.length,
+          )
+        : 14;
+    const riskAvg = typeof riskOverride === 'number' ? Math.round((computedSessionRisk + riskOverride) / 2) : computedSessionRisk;
+    const fleetTrustScore = Math.max(0, Math.min(100, Math.round(postureAvg * 0.6 + (100 - riskAvg) * 0.4)));
+    return { postureAvg, riskAvg, fleetTrustScore };
+  }
+
+  private seedTrustHistoryBaseline(now = Date.now()) {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const hourMs = 60 * 60 * 1000;
+    const samples: Array<{
+      offsetMs: number;
+      fleetTrustScore: number;
+      postureAvg: number;
+      riskAvg: number;
+      eventSource: TrustTrendPoint['eventSource'];
+      note: string;
+    }> = [
+      { offsetMs: 28 * dayMs, fleetTrustScore: 76, postureAvg: 78, riskAvg: 27, eventSource: 'baseline', note: 'Initial fleet onboarding' },
+      { offsetMs: 24 * dayMs, fleetTrustScore: 79, postureAvg: 81, riskAvg: 24, eventSource: 'posture', note: 'MDM disk encryption rollout' },
+      { offsetMs: 19 * dayMs, fleetTrustScore: 74, postureAvg: 77, riskAvg: 30, eventSource: 'pep', note: 'Contractor patch drift detected' },
+      { offsetMs: 14 * dayMs, fleetTrustScore: 82, postureAvg: 84, riskAvg: 21, eventSource: 'posture', note: 'OS patch baseline remediation' },
+      { offsetMs: 10 * dayMs, fleetTrustScore: 85, postureAvg: 86, riskAvg: 17, eventSource: 'baseline', note: 'WebAuthn MFA enforcement enabled' },
+      { offsetMs: 6 * dayMs, fleetTrustScore: 81, postureAvg: 83, riskAvg: 22, eventSource: 'proxy', note: 'Off-hours anomaly step-up' },
+      { offsetMs: 4 * dayMs, fleetTrustScore: 84, postureAvg: 86, riskAvg: 19, eventSource: 'posture', note: 'Endpoint AV signatures synced' },
+      { offsetMs: 2 * dayMs, fleetTrustScore: 87, postureAvg: 88, riskAvg: 15, eventSource: 'baseline', note: 'Trusted posture steady state' },
+      { offsetMs: 18 * hourMs, fleetTrustScore: 85, postureAvg: 87, riskAvg: 18, eventSource: 'pep', note: 'Continuous PEP verification' },
+      { offsetMs: 12 * hourMs, fleetTrustScore: 83, postureAvg: 85, riskAvg: 20, eventSource: 'proxy', note: 'Contractor endpoint 30d behind' },
+      { offsetMs: 6 * hourMs, fleetTrustScore: 86, postureAvg: 88, riskAvg: 17, eventSource: 'posture', note: 'Hourly device posture heartbeat' },
+      { offsetMs: 2 * hourMs, fleetTrustScore: 88, postureAvg: 89, riskAvg: 14, eventSource: 'baseline', note: 'Verified mTLS + TOTP posture' },
+    ];
+
+    this.trustHistory = samples.map((s, idx) => {
+      const ts = now - s.offsetMs;
+      return {
+        id: `trust_seed_${idx + 1}`,
+        timestamp: ts,
+        label: this.formatTrendLabel(ts, '7d'),
+        fleetTrustScore: s.fleetTrustScore,
+        postureAvg: s.postureAvg,
+        riskAvg: s.riskAvg,
+        eventSource: s.eventSource,
+        note: s.note,
+      };
+    });
+  }
+
+  private appendTrustSnapshot(
+    eventSource: TrustTrendPoint['eventSource'],
+    note: string,
+    riskOverride?: number,
+    now = Date.now(),
+  ) {
+    const { postureAvg, riskAvg, fleetTrustScore } = this.computeFleetAverages(riskOverride);
+    const point: TrustTrendPoint = {
+      id: `trust_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      timestamp: now,
+      label: this.formatTrendLabel(now, '24h'),
+      fleetTrustScore,
+      postureAvg,
+      riskAvg,
+      eventSource,
+      note,
+    };
+    this.trustHistory.push(point);
+    if (this.trustHistory.length > 180) {
+      this.trustHistory = this.trustHistory.slice(-180);
+    }
+  }
+
+  private categorizeViolation(action: string, detail: string): {
+    category: string;
+    bucket: 'postureDeficit' | 'networkContext' | 'rbacOrMfa' | 'threatOrDlp';
+    severity: ThreatSeverity;
+  } {
+    const text = `${action} ${detail}`.toUpperCase();
+    if (text.includes('POSTURE') || text.includes('ENCRYPTION') || text.includes('ANTIVIRUS') || text.includes('PATCH')) {
+      return { category: 'Posture & Encryption', bucket: 'postureDeficit', severity: 'high' };
+    }
+    if (text.includes('FIREWALL') || text.includes('DNS') || text.includes('COUNTRY') || text.includes('TOR') || text.includes('TRAVEL') || text.includes('TUNNEL')) {
+      return { category: 'Geo / Network / Firewall', bucket: 'networkContext', severity: 'high' };
+    }
+    if (text.includes('DLP') || text.includes('EXFIL') || text.includes('BRUTE') || text.includes('LOCKED')) {
+      return { category: 'DLP & Threat Detection', bucket: 'threatOrDlp', severity: 'critical' };
+    }
+    return { category: 'RBAC & Step-Up MFA', bucket: 'rbacOrMfa', severity: 'medium' };
+  }
+
+  public getAnalyticsOverview(user: StoredUser, range: AnalyticsTimeRange = '7d'): AnalyticsOverviewResponse {
+    const now = Date.now();
+    const isAdmin = user.role === 'admin';
+    const rangeMs =
+      range === '24h' ? 24 * 60 * 60 * 1000 : range === '7d' ? 7 * 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
+    const windowStart = now - rangeMs;
+
+    if (this.trustHistory.length === 0) {
+      this.seedTrustHistoryBaseline(now);
+    }
+
+    const filteredRequests = Array.from(this.appRequestsById.values())
+      .filter((r) => isAdmin || r.userId === user.id)
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const totalAppRequests = filteredRequests.length;
+    const pendingRequests = filteredRequests.filter((r) => r.status === 'pending').length;
+    const decidedRequests = filteredRequests.filter((r) => r.status !== 'pending');
+    const approvedRequests = filteredRequests.filter((r) => r.status === 'approved').length;
+    const approvalRatePercent =
+      decidedRequests.length > 0 ? Math.round((approvedRequests / decidedRequests.length) * 100) : 100;
+
+    // App Access Breakdown combining access requests + live proxy audit logs
+    const scopedAudits = isAdmin ? this.auditLogs : this.auditLogs.filter((a) => a.userId === user.id);
+    const appAccessBreakdown: AppAccessStatItem[] = Array.from(this.appCatalog.values()).map((app) => {
+      const appReqs = filteredRequests.filter((r) => r.appId === app.id);
+      const pendingCount = appReqs.filter((r) => r.status === 'pending').length;
+      const approvedCount = appReqs.filter((r) => r.status === 'approved').length;
+      const rejectedCount = appReqs.filter((r) => r.status === 'rejected').length;
+
+      const appToken = app.id.toUpperCase();
+      const appNameLower = app.name.toLowerCase();
+      const matchingAudits = scopedAudits.filter(
+        (a) =>
+          (a.action.startsWith('PROXY_') || a.action.startsWith('SDP_') || a.action.startsWith('FIREWALL_')) &&
+          (a.detail.toLowerCase().includes(appNameLower) || a.detail.toLowerCase().includes(` ${app.id}:`) || a.detail.includes(appToken)),
+      );
+      const proxiedAllows = matchingAudits.filter((a) => a.action === 'PROXY_APP_ACCESSED' || a.action === 'PROXY_APP_ACTION').length;
+      const proxiedDenies = matchingAudits.filter((a) => a.outcome === 'deny' || a.outcome === 'challenge').length;
+      const totalActivity = pendingCount + approvedCount + rejectedCount + proxiedAllows + proxiedDenies;
+
+      return {
+        appId: app.id,
+        appName: app.name,
+        category: app.category,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+        proxiedAllows,
+        proxiedDenies,
+        totalActivity,
+      };
+    });
+
+    // Policy violations from audit logs + threat alerts
+    const violationAudits = scopedAudits
+      .filter((a) => a.outcome === 'deny' || a.outcome === 'challenge')
+      .slice()
+      .reverse();
+
+    const scopedAlerts = isAdmin
+      ? this.threatAlerts
+      : this.threatAlerts.filter((a) => a.userId === user.id);
+
+    const recentViolations: RecentViolationItem[] = violationAudits.slice(0, 30).map((a) => {
+      const cat = this.categorizeViolation(a.action, a.detail);
+      return {
+        id: a.id,
+        timestamp: a.timestamp,
+        source: a.action,
+        category: cat.category,
+        userEmail: a.userEmail,
+        detail: a.detail,
+        outcome: a.outcome === 'challenge' ? 'challenge' : 'deny',
+      };
+    });
+
+    // Add historical seeded baseline buckets + live violation timestamps
+    const bucketCount = range === '24h' ? 6 : range === '7d' ? 7 : 6;
+    const bucketWidth = rangeMs / bucketCount;
+    const baselineSeeds: Array<{ postureDeficit: number; networkContext: number; rbacOrMfa: number; threatOrDlp: number }> =
+      range === '24h'
+        ? [
+            { postureDeficit: 1, networkContext: 1, rbacOrMfa: 1, threatOrDlp: 0 },
+            { postureDeficit: 0, networkContext: 2, rbacOrMfa: 1, threatOrDlp: 0 },
+            { postureDeficit: 2, networkContext: 1, rbacOrMfa: 0, threatOrDlp: 1 },
+            { postureDeficit: 1, networkContext: 1, rbacOrMfa: 2, threatOrDlp: 0 },
+            { postureDeficit: 1, networkContext: 0, rbacOrMfa: 1, threatOrDlp: 1 },
+            { postureDeficit: 1, networkContext: 1, rbacOrMfa: 0, threatOrDlp: 0 },
+          ]
+        : range === '7d'
+          ? [
+              { postureDeficit: 2, networkContext: 1, rbacOrMfa: 2, threatOrDlp: 1 },
+              { postureDeficit: 1, networkContext: 3, rbacOrMfa: 1, threatOrDlp: 0 },
+              { postureDeficit: 3, networkContext: 2, rbacOrMfa: 2, threatOrDlp: 1 },
+              { postureDeficit: 1, networkContext: 1, rbacOrMfa: 3, threatOrDlp: 1 },
+              { postureDeficit: 2, networkContext: 2, rbacOrMfa: 1, threatOrDlp: 0 },
+              { postureDeficit: 1, networkContext: 2, rbacOrMfa: 1, threatOrDlp: 1 },
+              { postureDeficit: 1, networkContext: 1, rbacOrMfa: 1, threatOrDlp: 0 },
+            ]
+          : [
+              { postureDeficit: 6, networkContext: 5, rbacOrMfa: 4, threatOrDlp: 2 },
+              { postureDeficit: 5, networkContext: 7, rbacOrMfa: 6, threatOrDlp: 3 },
+              { postureDeficit: 8, networkContext: 4, rbacOrMfa: 5, threatOrDlp: 2 },
+              { postureDeficit: 4, networkContext: 6, rbacOrMfa: 4, threatOrDlp: 3 },
+              { postureDeficit: 5, networkContext: 5, rbacOrMfa: 3, threatOrDlp: 2 },
+              { postureDeficit: 3, networkContext: 4, rbacOrMfa: 4, threatOrDlp: 1 },
+            ];
+
+    const violationTrend: PolicyViolationSeriesPoint[] = Array.from({ length: bucketCount }, (_, idx) => {
+      const start = windowStart + idx * bucketWidth;
+      const end = idx === bucketCount - 1 ? now + 1 : windowStart + (idx + 1) * bucketWidth;
+      const seed = baselineSeeds[idx] || { postureDeficit: 0, networkContext: 0, rbacOrMfa: 0, threatOrDlp: 0 };
+      const point: PolicyViolationSeriesPoint = {
+        label: this.formatTrendLabel(end - 1, range),
+        timestamp: start,
+        postureDeficit: seed.postureDeficit,
+        networkContext: seed.networkContext,
+        rbacOrMfa: seed.rbacOrMfa,
+        threatOrDlp: seed.threatOrDlp,
+        total: 0,
+      };
+
+      for (const a of violationAudits) {
+        if (a.timestamp >= start && a.timestamp < end) {
+          const cat = this.categorizeViolation(a.action, a.detail);
+          point[cat.bucket] += 1;
+        }
+      }
+      for (const al of scopedAlerts) {
+        if (al.detectedAt >= start && al.detectedAt < end) {
+          const cat = this.categorizeViolation(al.category, al.detail);
+          point[cat.bucket] += 1;
+        }
+      }
+      if (idx === bucketCount - 1 && this.dlpBlockedCount > 0) {
+        point.threatOrDlp += this.dlpBlockedCount;
+      }
+
+      point.total = point.postureDeficit + point.networkContext + point.rbacOrMfa + point.threatOrDlp;
+      return point;
+    });
+
+    const catTotals = {
+      postureDeficit: violationTrend.reduce((s, p) => s + p.postureDeficit, 0),
+      networkContext: violationTrend.reduce((s, p) => s + p.networkContext, 0),
+      rbacOrMfa: violationTrend.reduce((s, p) => s + p.rbacOrMfa, 0),
+      threatOrDlp: violationTrend.reduce((s, p) => s + p.threatOrDlp, 0),
+    };
+    const totalPolicyViolations =
+      catTotals.postureDeficit + catTotals.networkContext + catTotals.rbacOrMfa + catTotals.threatOrDlp;
+    const safeDenom = Math.max(1, totalPolicyViolations);
+
+    const rawCategories: PolicyViolationCategoryItem[] = [
+      {
+        category: 'Posture & Encryption',
+        count: catTotals.postureDeficit,
+        severity: 'high',
+        sharePercent: Math.round((catTotals.postureDeficit / safeDenom) * 100),
+      },
+      {
+        category: 'Geo / Network / Firewall',
+        count: catTotals.networkContext,
+        severity: 'high',
+        sharePercent: Math.round((catTotals.networkContext / safeDenom) * 100),
+      },
+      {
+        category: 'RBAC & Step-Up MFA',
+        count: catTotals.rbacOrMfa,
+        severity: 'medium',
+        sharePercent: Math.round((catTotals.rbacOrMfa / safeDenom) * 100),
+      },
+      {
+        category: 'DLP & Threat Detection',
+        count: catTotals.threatOrDlp,
+        severity: 'critical',
+        sharePercent: Math.round((catTotals.threatOrDlp / safeDenom) * 100),
+      },
+    ];
+    const violationCategories = rawCategories.sort((a, b) => b.count - a.count);
+
+    // Historical + live Trust Score Trend
+    const liveCurrent = this.computeFleetAverages();
+    const windowedTrust = this.trustHistory
+      .filter((p) => p.timestamp >= windowStart)
+      .map((p) => ({
+        ...p,
+        label: this.formatTrendLabel(p.timestamp, range),
+      }));
+
+    const livePoint: TrustTrendPoint = {
+      id: `trust_now_${now}`,
+      timestamp: now,
+      label: range === '24h' ? 'Now' : 'Today',
+      fleetTrustScore: liveCurrent.fleetTrustScore,
+      postureAvg: liveCurrent.postureAvg,
+      riskAvg: liveCurrent.riskAvg,
+      eventSource: 'baseline',
+      note: 'Current live fleet snapshot',
+    };
+
+    const trustTrend = [...windowedTrust, livePoint].slice(-24);
+    const firstScore = trustTrend[0]?.fleetTrustScore ?? liveCurrent.fleetTrustScore;
+    const trustScoreDelta = liveCurrent.fleetTrustScore - firstScore;
+    const blockedRequests =
+      violationAudits.filter((a) => a.outcome === 'deny').length +
+      appAccessBreakdown.reduce((acc, a) => acc + a.proxiedDenies, 0);
+
+    return {
+      range,
+      generatedAt: now,
+      summary: {
+        totalAppRequests,
+        pendingRequests,
+        approvalRatePercent,
+        totalPolicyViolations,
+        blockedRequests,
+        currentTrustScore: liveCurrent.fleetTrustScore,
+        trustScoreDelta,
+        avgPostureScore: liveCurrent.postureAvg,
+      },
+      trustTrend,
+      appAccessBreakdown,
+      recentAccessRequests: filteredRequests.slice(0, 25),
+      violationTrend,
+      violationCategories,
+      recentViolations,
     };
   }
 
@@ -3204,5 +3677,297 @@ export class ZeroGateAuthStore {
       targetSnapshot,
     };
   }
+
+  // Phase 5: Live Events, Durable Snapshot Persistence & AI Triage Context
+
+  private emitLiveEvent(event: Omit<ZeroGateLiveEvent, 'id'>) {
+    const fullEvent: ZeroGateLiveEvent = {
+      ...event,
+      id: `live_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    };
+    this.liveEvents.unshift(fullEvent);
+    if (this.liveEvents.length > 120) {
+      this.liveEvents.length = 120;
+    }
+    for (const listener of this.eventListeners) {
+      try {
+        listener(fullEvent);
+      } catch {
+        // Isolate subscriber errors from core store execution
+      }
+    }
+  }
+
+  public subscribeEvents(listener: (event: ZeroGateLiveEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  public getRecentLiveEvents(userId: string, isAdmin: boolean, limitCount = 40): ZeroGateLiveEvent[] {
+    const filtered = isAdmin
+      ? this.liveEvents
+      : this.liveEvents.filter((e) => !e.userId || e.userId === userId || e.userId === 'system');
+    return filtered.slice(0, limitCount);
+  }
+
+  public getPersistenceStatus(): PersistenceStatus {
+    return {
+      durableStoreEnabled: Boolean(this.persistenceFilePath),
+      lastSavedAt: this.lastSavedAt,
+      totalPersistedAudits: this.auditLogs.length,
+      totalPersistedAlerts: this.threatAlerts.length,
+    };
+  }
+
+  public getAiTriageContext(alertId?: string) {
+    const selectedAlert = alertId ? this.threatAlerts.find((a) => a.id === alertId) || null : null;
+    const openAlerts = this.threatAlerts.filter((a) => a.status === 'open').slice(0, 12);
+    const recentAudits = this.auditLogs.slice(-20).reverse();
+    const untrustedDevices = Array.from(this.devicesById.values())
+      .filter((d) => d.trustLevel !== 'trusted')
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        userId: d.userId,
+        postureScore: d.postureScore,
+        trustLevel: d.trustLevel,
+        findings: d.findings,
+      }));
+    const activeSessions = Array.from(this.sessionsById.values())
+      .filter((s) => s.status === 'active')
+      .map((s) => ({
+        id: s.id,
+        userEmail: s.userEmail,
+        userRole: s.userRole,
+        authMethods: s.authMethods,
+        lastRiskScore: s.lastRiskScore ?? 0,
+        stepUpRequired: Boolean(s.stepUpRequired),
+      }));
+    const policies = Array.from(this.policiesById.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      targetScope: p.targetScope,
+      minPostureScore: p.minPostureScore,
+      stepUpRiskThreshold: p.stepUpRiskThreshold,
+      denyRiskThreshold: p.denyRiskThreshold,
+      requireManagedDevice: p.requireManagedDevice,
+      allowedCountries: p.allowedCountries,
+      enabled: p.enabled,
+    }));
+
+    return {
+      selectedAlert,
+      openAlerts,
+      recentAudits,
+      untrustedDevices,
+      activeSessions,
+      policies,
+      dlpBlockedCount: this.dlpBlockedCount,
+      auditIntegrity: this.verifyAuditChain(),
+    };
+  }
+
+  public resetAllToBaseline(adminUser: StoredUser, keepSessionId: string, ipAddress: string): PersistenceStatus {
+    const preservedUser = this.usersById.get(adminUser.id);
+    const preservedSession = this.sessionsById.get(keepSessionId);
+
+    this.usersById.clear();
+    this.userIdByEmail.clear();
+    this.sessionsById.clear();
+    this.pendingChallenges.clear();
+    this.webauthnChallenges.clear();
+    this.auditLogs = [];
+    this.lastAuditHash = '0'.repeat(64);
+    this.demoPasswords = {};
+    this.devicesById.clear();
+    this.policiesById.clear();
+    this.lastEvaluationBySession.clear();
+    this.appCatalog.clear();
+    this.appGrantsByUser.clear();
+    this.appRequestsById.clear();
+    this.tunnelsBySessionId.clear();
+    this.hrEmployees = [];
+    this.hrPtoRequests = [];
+    this.financeAccounts = [];
+    this.financeWires = [];
+    this.devopsClusters = [];
+    this.devopsDeployments = [];
+    this.threatAlerts = [];
+    this.dnsBlockRules = [];
+    this.firewallRules = [];
+    this.siemDeliveries = [];
+    this.userNotifications = [];
+    this.lastGeoByUserId.clear();
+    this.lastSimulatedContextByUserId.clear();
+    this.dlpBlockedCount = 0;
+    this.trustHistory = [];
+
+    this.seedBaselineState();
+
+    if (preservedUser && !this.usersById.has(preservedUser.id)) {
+      this.usersById.set(preservedUser.id, preservedUser);
+      this.userIdByEmail.set(preservedUser.email.toLowerCase(), preservedUser.id);
+    }
+    if (preservedSession) {
+      this.sessionsById.set(preservedSession.id, preservedSession);
+    }
+
+    this.recordAudit(
+      adminUser.id,
+      adminUser.email,
+      'BASELINE_STATE_RESET',
+      'allow',
+      `Admin ${adminUser.email} reset ZeroGate persistent baseline state.`,
+      ipAddress,
+    );
+    this.persistNow();
+    return this.getPersistenceStatus();
+  }
+
+  private schedulePersist() {
+    if (!this.persistenceFilePath || this.suppressPersist) return;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.persistNow();
+    }, 80);
+    this.persistTimer.unref?.();
+  }
+
+  public persistNow() {
+    if (!this.persistenceFilePath || this.suppressPersist) return;
+    try {
+      const dir = path.dirname(this.persistenceFilePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const snapshot = {
+        version: 1,
+        savedAt: Date.now(),
+        signingSecret: this.signingSecret,
+        users: Array.from(this.usersById.values()),
+        sessions: Array.from(this.sessionsById.values()),
+        auditLogs: this.auditLogs,
+        lastAuditHash: this.lastAuditHash,
+        demoPasswords: this.demoPasswords,
+        devices: Array.from(this.devicesById.values()),
+        policies: Array.from(this.policiesById.values()),
+        appGrants: Array.from(this.appGrantsByUser.entries()).map(([uid, grants]) => [
+          uid,
+          Array.from(grants.entries()),
+        ]),
+        appRequests: Array.from(this.appRequestsById.values()),
+        tunnels: Array.from(this.tunnelsBySessionId.entries()),
+        hrEmployees: this.hrEmployees,
+        hrPtoRequests: this.hrPtoRequests,
+        financeAccounts: this.financeAccounts,
+        financeWires: this.financeWires,
+        devopsClusters: this.devopsClusters,
+        devopsDeployments: this.devopsDeployments,
+        threatAlerts: this.threatAlerts,
+        dnsBlockRules: this.dnsBlockRules,
+        firewallRules: this.firewallRules,
+        siemDeliveries: this.siemDeliveries,
+        userNotifications: this.userNotifications,
+        lastGeoByUserId: Array.from(this.lastGeoByUserId.entries()),
+        dlpBlockedCount: this.dlpBlockedCount,
+        trustHistory: this.trustHistory,
+      };
+      const tmpFile = `${this.persistenceFilePath}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(snapshot), 'utf8');
+      fs.renameSync(tmpFile, this.persistenceFilePath);
+      this.lastSavedAt = snapshot.savedAt;
+    } catch (err) {
+      console.warn('ZeroGate snapshot persist failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  private tryLoadSnapshot(filePath: string): Record<string, unknown> | null {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.users)) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private hydrateFromSnapshot(snapshot: Record<string, unknown>) {
+    this.suppressPersist = true;
+    try {
+      this.seedPortalAppsAndDemoData();
+      const users = (snapshot.users as StoredUser[]) || [];
+      for (const u of users) {
+        this.usersById.set(u.id, u);
+        this.userIdByEmail.set(u.email.toLowerCase(), u.id);
+      }
+      const sessions = (snapshot.sessions as ZeroGateSession[]) || [];
+      for (const s of sessions) {
+        this.sessionsById.set(s.id, s);
+      }
+      this.auditLogs = Array.isArray(snapshot.auditLogs) ? (snapshot.auditLogs as AuditEventRecord[]) : [];
+      this.lastAuditHash =
+        typeof snapshot.lastAuditHash === 'string' ? snapshot.lastAuditHash : '0'.repeat(64);
+      this.demoPasswords =
+        snapshot.demoPasswords && typeof snapshot.demoPasswords === 'object'
+          ? (snapshot.demoPasswords as Record<string, string>)
+          : {};
+      const devices = (snapshot.devices as RegisteredDevice[]) || [];
+      for (const d of devices) {
+        this.devicesById.set(d.id, d);
+      }
+      const policies = (snapshot.policies as ZeroTrustPolicy[]) || [];
+      for (const p of policies) {
+        this.policiesById.set(p.id, p);
+      }
+      if (Array.isArray(snapshot.appGrants)) {
+        for (const [uid, entries] of snapshot.appGrants as Array<[string, Array<[InternalAppId, number | null]>]>) {
+          this.appGrantsByUser.set(uid, new Map(entries));
+        }
+      }
+      const requests = (snapshot.appRequests as AppAccessRequest[]) || [];
+      for (const r of requests) {
+        this.appRequestsById.set(r.id, r);
+      }
+      if (Array.isArray(snapshot.tunnels)) {
+        for (const [sid, t] of snapshot.tunnels as Array<[string, SecureTunnelState]>) {
+          this.tunnelsBySessionId.set(sid, t);
+        }
+      }
+      if (Array.isArray(snapshot.hrEmployees)) this.hrEmployees = snapshot.hrEmployees as HrEmployeeRecord[];
+      if (Array.isArray(snapshot.hrPtoRequests)) this.hrPtoRequests = snapshot.hrPtoRequests as HrPtoRequest[];
+      if (Array.isArray(snapshot.financeAccounts)) this.financeAccounts = snapshot.financeAccounts as FinanceAccountRecord[];
+      if (Array.isArray(snapshot.financeWires)) this.financeWires = snapshot.financeWires as FinanceWireItem[];
+      if (Array.isArray(snapshot.devopsClusters)) this.devopsClusters = snapshot.devopsClusters as DevOpsClusterRecord[];
+      if (Array.isArray(snapshot.devopsDeployments)) this.devopsDeployments = snapshot.devopsDeployments as DevOpsDeploymentRecord[];
+      this.threatAlerts = Array.isArray(snapshot.threatAlerts) ? (snapshot.threatAlerts as ThreatAlert[]) : [];
+      this.dnsBlockRules = Array.isArray(snapshot.dnsBlockRules) ? (snapshot.dnsBlockRules as DnsBlockRule[]) : [];
+      this.firewallRules = Array.isArray(snapshot.firewallRules) ? (snapshot.firewallRules as FirewallRule[]) : [];
+      this.siemDeliveries = Array.isArray(snapshot.siemDeliveries) ? (snapshot.siemDeliveries as SiemWebhookDelivery[]) : [];
+      this.userNotifications = Array.isArray(snapshot.userNotifications)
+        ? (snapshot.userNotifications as UserSecurityNotification[])
+        : [];
+      if (Array.isArray(snapshot.lastGeoByUserId)) {
+        for (const [uid, geo] of snapshot.lastGeoByUserId as Array<[string, { country: string; seenAt: number }]>) {
+          this.lastGeoByUserId.set(uid, geo);
+        }
+      }
+      this.dlpBlockedCount = typeof snapshot.dlpBlockedCount === 'number' ? snapshot.dlpBlockedCount : 0;
+      this.trustHistory = Array.isArray(snapshot.trustHistory)
+        ? (snapshot.trustHistory as TrustTrendPoint[])
+        : [];
+      if (this.trustHistory.length === 0) {
+        this.seedTrustHistoryBaseline(Date.now());
+      }
+      this.lastSavedAt = typeof snapshot.savedAt === 'number' ? snapshot.savedAt : Date.now();
+    } finally {
+      this.suppressPersist = false;
+    }
+  }
 }
+
 

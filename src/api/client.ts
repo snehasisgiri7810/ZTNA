@@ -1,5 +1,9 @@
 import type {
   AccessContext,
+  AiPolicyDraftResult,
+  AiTriageBrief,
+  AnalyticsOverviewResponse,
+  AnalyticsTimeRange,
   AppAccessRequest,
   ApprovalStatus,
   AttackScenarioType,
@@ -15,6 +19,7 @@ import type {
   FirewallRule,
   InternalAppDescriptor,
   InternalAppId,
+  PersistenceStatus,
   PolicyEvaluationResult,
   PolicyScope,
   ProxiedAppResponse,
@@ -27,6 +32,7 @@ import type {
   ThreatAlert,
   TotpSetupResponse,
   UserRole,
+  ZeroGateLiveEvent,
   ZeroGateSession,
   ZeroTrustPolicy,
 } from '../../shared/types';
@@ -217,6 +223,8 @@ export const api = {
       lastEvaluation: PolicyEvaluationResult | null;
       auditLogs: AuditEventRecord[];
       auditChain: { valid: boolean; totalRecords: number; brokenAtSeq?: number };
+      persistence: PersistenceStatus;
+      liveEvents: ZeroGateLiveEvent[];
     }>(`/api/sessions/me${peek ? '?peek=1' : ''}`),
 
   revokeSession: (payload: { sessionId?: string; allOthers?: boolean }) =>
@@ -335,6 +343,9 @@ export const api = {
   // Phase 4: SecOps, Threat Detection, DLP, DNS/Firewall, SIEM & Attack Simulator
   getSecOpsOverview: () => apiFetch<SecOpsOverviewResponse>('/api/secops/overview'),
 
+  getAnalyticsOverview: (range: AnalyticsTimeRange = '7d') =>
+    apiFetch<AnalyticsOverviewResponse>(`/api/analytics/overview?range=${encodeURIComponent(range)}`),
+
   markNotificationRead: (notificationId?: string) =>
     apiFetch<{ ok: boolean }>('/api/secops/notifications/read', {
       method: 'POST',
@@ -412,4 +423,94 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  resetBaseline: () =>
+    apiFetch<{ ok: boolean; persistence: PersistenceStatus; message: string }>('/api/admin/baseline-reset', {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  generateAiTriage: (alertId?: string) =>
+    apiFetch<{ brief: AiTriageBrief }>('/api/secops/ai/triage', {
+      method: 'POST',
+      body: JSON.stringify(alertId ? { alertId } : {}),
+    }),
+
+  generateAiPolicyDraft: (payload: { prompt: string; targetScope?: PolicyScope }) =>
+    apiFetch<{ draft: AiPolicyDraftResult }>('/api/secops/ai/policy-draft', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+
+export function subscribeToLiveEvents(
+  onEvent: (event: ZeroGateLiveEvent) => void,
+  onStatusChange?: (status: 'connecting' | 'live' | 'reconnecting') => void,
+): () => void {
+  const controller = new AbortController();
+  let stopped = false;
+
+  async function connect() {
+    while (!stopped && !controller.signal.aborted) {
+      const token = sessionTokenInMemory;
+      if (!token) return;
+      onStatusChange?.('connecting');
+      try {
+        const res = await fetch('/api/events/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (res.status === 401) {
+          const errData = (await res.json().catch(() => ({}))) as { message?: string };
+          sessionTokenInMemory = null;
+          onSessionInvalidated?.(errData.message || 'Session expired or revoked.');
+          return;
+        }
+        if (!res.ok || !res.body) {
+          throw new Error(`Stream HTTP ${res.status}`);
+        }
+        onStatusChange?.('live');
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!stopped && !controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                const jsonText = line.slice(5).trim();
+                if (!jsonText) continue;
+                try {
+                  const evt = JSON.parse(jsonText) as ZeroGateLiveEvent;
+                  onEvent(evt);
+                } catch {
+                  // Ignore malformed SSE payload chunk
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        if (stopped || controller.signal.aborted) return;
+      }
+      if (!stopped && !controller.signal.aborted) {
+        onStatusChange?.('reconnecting');
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+    }
+  }
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    controller.abort();
+  };
+}
+

@@ -478,3 +478,151 @@ export interface AttackSimulationResult {
   sessionRevoked?: boolean;
   targetSnapshot?: AttackSimulatorTargetSnapshot;
 }
+
+// Phase 5: Live Event Stream, Durable Persistence & AI SecOps Copilot
+
+export type LiveEventType =
+  | 'connected'
+  | 'audit'
+  | 'alert'
+  | 'session_revoked'
+  | 'policy_updated'
+  | 'posture_updated'
+  | 'access_request'
+  | 'tunnel_updated';
+
+export interface ZeroGateLiveEvent {
+  id: string;
+  type: LiveEventType;
+  timestamp: number;
+  userId?: string;
+  sessionId?: string;
+  severity?: ThreatSeverity;
+  outcome?: 'allow' | 'deny' | 'challenge';
+  title: string;
+  detail: string;
+  action?: string;
+  riskScore?: number;
+}
+
+export interface PersistenceStatus {
+  durableStoreEnabled: boolean;
+  lastSavedAt: number | null;
+  totalPersistedAudits: number;
+  totalPersistedAlerts: number;
+}
+
+export interface AiTriageAction {
+  priority: 'immediate' | 'short_term' | 'hardening';
+  action: string;
+  targetType: 'session' | 'policy' | 'device' | 'dns' | 'firewall';
+  rationale: string;
+}
+
+export interface AiTriageBrief {
+  model: string;
+  generatedAt: number;
+  alertId?: string;
+  executiveSummary: string;
+  severityAssessment: ThreatSeverity;
+  attackVector: string;
+  impactedAssets: string[];
+  recommendedActions: AiTriageAction[];
+  policyTuningTip: string;
+}
+
+export interface AiPolicyDraftResult {
+  model: string;
+  generatedAt: number;
+  summary: string;
+  targetScope: PolicyScope;
+  patch: {
+    allowedRoles: UserRole[];
+    requireManagedDevice: boolean;
+    minPostureScore: number;
+    requireDiskEncryption: boolean;
+    requireAntivirus: boolean;
+    allowedCountries: string[];
+    businessHoursOnly: boolean;
+    stepUpRiskThreshold: number;
+    denyRiskThreshold: number;
+  };
+  warnings: string[];
+}
+
+// Phase 6: Analytics Dashboard — App Access Requests, Policy Violations & Trust Score Trends
+
+export type AnalyticsTimeRange = '24h' | '7d' | '30d';
+
+export interface TrustTrendPoint {
+  id: string;
+  timestamp: number;
+  label: string;
+  fleetTrustScore: number;
+  postureAvg: number;
+  riskAvg: number;
+  eventSource: 'baseline' | 'posture' | 'pep' | 'proxy' | 'attack_sim';
+  note?: string;
+}
+
+export interface AppAccessStatItem {
+  appId: InternalAppId;
+  appName: string;
+  category: string;
+  pendingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+  proxiedAllows: number;
+  proxiedDenies: number;
+  totalActivity: number;
+}
+
+export interface PolicyViolationSeriesPoint {
+  label: string;
+  timestamp: number;
+  postureDeficit: number;
+  networkContext: number;
+  rbacOrMfa: number;
+  threatOrDlp: number;
+  total: number;
+}
+
+export interface PolicyViolationCategoryItem {
+  category: string;
+  count: number;
+  severity: ThreatSeverity;
+  sharePercent: number;
+}
+
+export interface RecentViolationItem {
+  id: string;
+  timestamp: number;
+  source: string;
+  category: string;
+  userEmail: string;
+  detail: string;
+  outcome: 'deny' | 'challenge';
+}
+
+export interface AnalyticsOverviewResponse {
+  range: AnalyticsTimeRange;
+  generatedAt: number;
+  summary: {
+    totalAppRequests: number;
+    pendingRequests: number;
+    approvalRatePercent: number;
+    totalPolicyViolations: number;
+    blockedRequests: number;
+    currentTrustScore: number;
+    trustScoreDelta: number;
+    avgPostureScore: number;
+  };
+  trustTrend: TrustTrendPoint[];
+  appAccessBreakdown: AppAccessStatItem[];
+  recentAccessRequests: AppAccessRequest[];
+  violationTrend: PolicyViolationSeriesPoint[];
+  violationCategories: PolicyViolationCategoryItem[];
+  recentViolations: RecentViolationItem[];
+}
+
+

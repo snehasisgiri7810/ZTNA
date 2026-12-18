@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5,6 +6,11 @@ import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import { ZeroGateAuthStore } from './server/authStore';
 import { verifyFirebaseIdToken } from './server/firebaseVerify';
+import {
+  GeminiUnavailableError,
+  generatePolicyDraftFromPrompt,
+  generateSecOpsTriageBrief,
+} from './server/geminiSecops';
 import type {
   AccessContext,
   ApprovalStatus,
@@ -18,7 +24,9 @@ import type {
 } from './shared/types';
 
 const PORT = 3000;
-const authStore = new ZeroGateAuthStore();
+const authStore = new ZeroGateAuthStore({
+  persistenceFilePath: path.resolve(process.cwd(), '.zerogate-data', 'state.json'),
+});
 
 function getClientIp(req: express.Request): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -377,6 +385,56 @@ export function createApp() {
       lastEvaluation: authStore.getLastEvaluation(session.id),
       auditLogs: authStore.getAuditLogsForUser(user.id, user.role === 'admin', 60),
       auditChain: authStore.verifyAuditChain(),
+      persistence: authStore.getPersistenceStatus(),
+      liveEvents: authStore.getRecentLiveEvents(user.id, user.role === 'admin', 35),
+    });
+  });
+
+  app.get('/api/events/stream', requireZeroGateSession(false), (req: AuthedRequest, res) => {
+    const { user, session } = req.zgAuth!;
+    const isAdmin = user.role === 'admin';
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: unknown) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    writeEvent({
+      id: `conn_${Date.now()}`,
+      type: 'connected',
+      timestamp: Date.now(),
+      userId: user.id,
+      sessionId: session.id,
+      severity: 'low',
+      outcome: 'allow',
+      title: 'Live Telemetry Stream Connected',
+      detail: `Continuous Zero Trust verification stream active for ${user.email}.`,
+    });
+
+    const unsubscribe = authStore.subscribeEvents((evt) => {
+      const relevant =
+        isAdmin ||
+        !evt.userId ||
+        evt.userId === user.id ||
+        evt.userId === 'system' ||
+        evt.sessionId === session.id;
+      if (relevant) {
+        writeEvent(evt);
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      res.end();
     });
   });
 
@@ -765,6 +823,12 @@ export function createApp() {
     res.json(authStore.getSecOpsOverview(req.zgAuth!.user));
   });
 
+  app.get('/api/analytics/overview', requireZeroGateSession(true), (req: AuthedRequest, res) => {
+    const rawRange = req.query.range;
+    const range = rawRange === '24h' || rawRange === '30d' ? rawRange : '7d';
+    res.json(authStore.getAnalyticsOverview(req.zgAuth!.user, range));
+  });
+
   app.post('/api/secops/notifications/read', requireZeroGateSession(true), (req: AuthedRequest, res) => {
     const body = req.body as Record<string, unknown>;
     const notificationId = typeof body?.notificationId === 'string' ? body.notificationId : undefined;
@@ -971,6 +1035,88 @@ export function createApp() {
       ipAddress: getClientIp(req),
     });
     res.json({ simulation: result });
+  });
+
+  // Phase 5: Admin Baseline Reset & Gemini AI SecOps Analyst / Policy Copilot
+  app.post('/api/admin/baseline-reset', requireZeroGateSession(true), requireAdminRole, (req: AuthedRequest, res) => {
+    const persistence = authStore.resetAllToBaseline(
+      req.zgAuth!.user,
+      req.zgAuth!.session.id,
+      getClientIp(req),
+    );
+    res.json({
+      ok: true,
+      persistence,
+      message: 'ZeroGate persisted state restored to clean demo baseline.',
+    });
+  });
+
+  app.post('/api/secops/ai/triage', requireZeroGateSession(true), requireAdminRole, async (req: AuthedRequest, res) => {
+    const body = req.body as Record<string, unknown>;
+    const alertId = typeof body?.alertId === 'string' && body.alertId.trim() ? body.alertId.trim() : undefined;
+    try {
+      const contextSnapshot = authStore.getAiTriageContext(alertId);
+      const brief = await generateSecOpsTriageBrief({ alertId, contextSnapshot });
+      authStore.recordAudit(
+        req.zgAuth!.user.id,
+        req.zgAuth!.user.email,
+        'AI_SECOPS_TRIAGE_GENERATED',
+        'allow',
+        `Generated Gemini AI triage brief (${brief.severityAssessment.toUpperCase()})${alertId ? ` for alert ${alertId}` : ''}.`,
+        getClientIp(req),
+      );
+      res.json({ brief });
+    } catch (err) {
+      if (err instanceof GeminiUnavailableError) {
+        res.status(err.statusCode).json({ error: 'AI_UNAVAILABLE', message: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: 'AI_TRIAGE_ERROR',
+        message: err instanceof Error ? err.message : 'Unexpected error generating AI triage brief.',
+      });
+    }
+  });
+
+  app.post('/api/secops/ai/policy-draft', requireZeroGateSession(true), requireAdminRole, async (req: AuthedRequest, res) => {
+    const body = req.body as Record<string, unknown>;
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (prompt.length < 6 || prompt.length > 600) {
+      res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'Provide a policy requirement between 6 and 600 characters.',
+      });
+      return;
+    }
+    const targetScopeHint: PolicyScope | undefined =
+      body.targetScope === 'global' || body.targetScope === 'hr' || body.targetScope === 'finance' || body.targetScope === 'devops'
+        ? body.targetScope
+        : undefined;
+    try {
+      const draft = await generatePolicyDraftFromPrompt({
+        prompt,
+        targetScopeHint,
+        existingPolicies: authStore.getPolicies(),
+      });
+      authStore.recordAudit(
+        req.zgAuth!.user.id,
+        req.zgAuth!.user.email,
+        'AI_POLICY_DRAFT_GENERATED',
+        'allow',
+        `Generated AI Zero Trust policy draft targeting scope "${draft.targetScope}".`,
+        getClientIp(req),
+      );
+      res.json({ draft });
+    } catch (err) {
+      if (err instanceof GeminiUnavailableError) {
+        res.status(err.statusCode).json({ error: 'AI_UNAVAILABLE', message: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: 'AI_POLICY_ERROR',
+        message: err instanceof Error ? err.message : 'Unexpected error generating AI policy draft.',
+      });
+    }
   });
 
   return app;

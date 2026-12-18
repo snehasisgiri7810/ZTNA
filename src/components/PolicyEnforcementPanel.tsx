@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { ShieldCheck, ShieldAlert, ShieldX, SlidersHorizontal, Play } from 'lucide-react';
+import { ShieldCheck, ShieldAlert, ShieldX, SlidersHorizontal, Play, Sparkles } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AccessContext,
+  AiPolicyDraftResult,
   PolicyEvaluationResult,
   PolicyScope,
   PublicUser,
@@ -52,6 +53,14 @@ export function PolicyEnforcementPanel({
   const [stepUpCode, setStepUpCode] = useState('');
   const [editingPolicyId, setEditingPolicyId] = useState<string | null>(null);
   const [policyDraft, setPolicyDraft] = useState<Partial<ZeroTrustPolicy>>({});
+
+  // AI Policy Builder state (admin)
+  const [aiPolicyPrompt, setAiPolicyPrompt] = useState(
+    'Restrict Finance Treasury to admins and employees on managed encrypted devices from US or GB with posture at least 85 during business hours.',
+  );
+  const [aiPolicyDraft, setAiPolicyDraft] = useState<AiPolicyDraftResult | null>(null);
+  const [aiPolicyBusy, setAiPolicyBusy] = useState(false);
+  const [aiPolicyError, setAiPolicyError] = useState<string | null>(null);
 
   const activeDevice = devices.find((d) => d.id === selectedDeviceId) || devices[0] || null;
 
@@ -106,6 +115,45 @@ export function PolicyEnforcementPanel({
       await onPoliciesUpdated();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to update policy.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGenerateAiPolicy(e: React.FormEvent) {
+    e.preventDefault();
+    setAiPolicyBusy(true);
+    setAiPolicyError(null);
+    try {
+      const res = await api.generateAiPolicyDraft({
+        prompt: aiPolicyPrompt,
+        targetScope: scope,
+      });
+      setAiPolicyDraft(res.draft);
+      onStatus(`Generated AI policy draft targeting "${res.draft.targetScope}" scope.`);
+    } catch (err) {
+      setAiPolicyError(err instanceof Error ? err.message : 'Failed to generate AI policy draft.');
+    } finally {
+      setAiPolicyBusy(false);
+    }
+  }
+
+  async function handleApplyAiPolicyDraft() {
+    if (!aiPolicyDraft) return;
+    const targetPol =
+      policies.find((p) => p.targetScope === aiPolicyDraft.targetScope) || policies[0];
+    if (!targetPol) {
+      setAiPolicyError('No matching Zero Trust policy found for this scope.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.updatePolicy(targetPol.id, aiPolicyDraft.patch);
+      onStatus(`Applied AI policy draft to "${targetPol.name}".`);
+      setAiPolicyDraft(null);
+      await onPoliciesUpdated();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to apply AI policy draft.');
     } finally {
       setBusy(false);
     }
@@ -358,6 +406,105 @@ export function PolicyEnforcementPanel({
           )}
         </section>
       </div>
+
+      {/* Admin AI Natural-Language Policy Builder */}
+      {user.role === 'admin' && (
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="border-b border-slate-100 pb-3">
+            <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-teal-700" aria-hidden="true" />
+              AI Natural-Language Policy Builder
+            </h2>
+            <p className="text-xs text-slate-500">
+              Describe access conditions in plain English to draft and apply a calibrated Zero Trust policy
+            </p>
+          </div>
+
+          <form onSubmit={handleGenerateAiPolicy} className="flex flex-col sm:flex-row gap-2.5">
+            <input
+              type="text"
+              value={aiPolicyPrompt}
+              onChange={(e) => setAiPolicyPrompt(e.target.value)}
+              aria-label="Natural-language policy requirement"
+              placeholder="e.g. Require managed encrypted devices with posture >= 85 for Finance..."
+              className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            />
+            <button
+              type="submit"
+              disabled={aiPolicyBusy || aiPolicyPrompt.trim().length < 6}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              {aiPolicyBusy ? 'Drafting...' : 'Draft Policy'}
+            </button>
+          </form>
+
+          {aiPolicyError && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+              {aiPolicyError}
+            </div>
+          )}
+
+          {aiPolicyDraft && (
+            <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900">
+                    Draft for scope: <span className="font-mono uppercase">{aiPolicyDraft.targetScope}</span>
+                  </p>
+                  <p className="text-xs text-slate-600">{aiPolicyDraft.summary}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleApplyAiPolicyDraft}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-800 hover:bg-teal-900 rounded-lg disabled:opacity-50"
+                  >
+                    Apply Policy to Scope
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiPolicyDraft(null)}
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-600 border border-slate-300 bg-white rounded-lg"
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                <div className="bg-white border border-slate-200 rounded p-2">
+                  <span className="text-slate-500 block">Roles</span>
+                  <span className="text-slate-900">{aiPolicyDraft.patch.allowedRoles.join(', ')}</span>
+                </div>
+                <div className="bg-white border border-slate-200 rounded p-2">
+                  <span className="text-slate-500 block">Min Posture</span>
+                  <span className="text-slate-900">{aiPolicyDraft.patch.minPostureScore}/100</span>
+                </div>
+                <div className="bg-white border border-slate-200 rounded p-2">
+                  <span className="text-slate-500 block">Step-Up / Deny</span>
+                  <span className="text-slate-900">
+                    {aiPolicyDraft.patch.stepUpRiskThreshold} / {aiPolicyDraft.patch.denyRiskThreshold}
+                  </span>
+                </div>
+                <div className="bg-white border border-slate-200 rounded p-2">
+                  <span className="text-slate-500 block">Countries</span>
+                  <span className="text-slate-900">{aiPolicyDraft.patch.allowedCountries.join(', ')}</span>
+                </div>
+              </div>
+
+              {aiPolicyDraft.warnings.length > 0 && (
+                <ul className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded p-2.5 space-y-0.5">
+                  {aiPolicyDraft.warnings.map((w, idx) => (
+                    <li key={idx}>• {w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Bottom: Centralized Policy Management */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">

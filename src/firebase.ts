@@ -96,6 +96,17 @@ export async function signOutFirebase(): Promise<void> {
   }
 }
 
+export interface FirestoreSyncSummary {
+  syncedAt: number;
+  syncedDocs: number;
+  mode: 'cloud' | 'skipped';
+  detail: string;
+}
+
+function safeId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'id';
+}
+
 export async function syncGoogleSessionToFirestore(
   firebaseUser: User,
   zgUser: PublicUser,
@@ -128,13 +139,12 @@ export async function syncGoogleSessionToFirestore(
       });
     }
   } catch (error) {
-    // Non-blocking telemetry sync failure is logged with structured Firestore context
     console.warn('Firestore user profile sync skipped:', error instanceof Error ? error.message : error);
     void userPath;
   }
 
   try {
-    const safeSessionId = session.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    const safeSessionId = safeId(session.id);
     await setDoc(doc(db, 'ztSessions', safeSessionId), {
       sessionId: safeSessionId,
       uid: firebaseUser.uid,
@@ -147,3 +157,148 @@ export async function syncGoogleSessionToFirestore(
     console.warn('Firestore session mirror skipped:', error instanceof Error ? error.message : error);
   }
 }
+
+export async function syncWorkspaceToFirestore(params: {
+  devices: Array<{
+    id: string;
+    userId: string;
+    name: string;
+    fingerprint: string;
+    postureScore: number;
+    trustLevel: 'trusted' | 'conditional' | 'untrusted';
+    posture: {
+      diskEncrypted: boolean;
+      antivirusActive: boolean;
+      patchLevel: 'current' | 'behind_30d' | 'critical_outdated';
+    };
+  }>;
+  policies: Array<{
+    id: string;
+    name: string;
+    targetScope: 'global' | 'hr' | 'finance' | 'devops';
+    minPostureScore: number;
+    stepUpRiskThreshold: number;
+    denyRiskThreshold: number;
+    enabled: boolean;
+  }>;
+  alerts?: Array<{
+    id: string;
+    category: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    title: string;
+    status: 'open' | 'acknowledged' | 'resolved';
+  }>;
+  isAdmin: boolean;
+  zgUserId: string;
+}): Promise<FirestoreSyncSummary> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    return {
+      syncedAt: Date.now(),
+      syncedDocs: 0,
+      mode: 'skipped',
+      detail: 'Sign in with verified Google SSO to mirror telemetry to Cloud Firestore.',
+    };
+  }
+
+  let syncedDocs = 0;
+
+  // Sync user's own devices (max 5 per sync to stay quota-efficient)
+  const myDevices = params.devices.filter((d) => d.userId === params.zgUserId).slice(0, 5);
+  for (const d of myDevices) {
+    const devId = safeId(d.id);
+    const devPath = `devices/${devId}`;
+    try {
+      const devRef = doc(db, 'devices', devId);
+      const snap = await getDoc(devRef);
+      if (!snap.exists()) {
+        await setDoc(devRef, {
+          deviceId: devId,
+          userId: currentUser.uid,
+          name: d.name.slice(0, 80) || 'Endpoint',
+          fingerprint: d.fingerprint.slice(0, 64) || 'fp-unknown',
+          postureScore: Math.max(0, Math.min(100, Math.round(d.postureScore))),
+          trustLevel: d.trustLevel,
+          diskEncrypted: Boolean(d.posture.diskEncrypted),
+          antivirusActive: Boolean(d.posture.antivirusActive),
+          patchLevel: d.posture.patchLevel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(devRef, {
+          name: d.name.slice(0, 80) || 'Endpoint',
+          fingerprint: d.fingerprint.slice(0, 64) || 'fp-unknown',
+          postureScore: Math.max(0, Math.min(100, Math.round(d.postureScore))),
+          trustLevel: d.trustLevel,
+          diskEncrypted: Boolean(d.posture.diskEncrypted),
+          antivirusActive: Boolean(d.posture.antivirusActive),
+          patchLevel: d.posture.patchLevel,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      syncedDocs += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, devPath);
+    }
+  }
+
+  if (params.isAdmin) {
+    for (const p of params.policies.slice(0, 5)) {
+      const polId = safeId(p.id);
+      const polPath = `ztPolicies/${polId}`;
+      try {
+        await setDoc(doc(db, 'ztPolicies', polId), {
+          policyId: polId,
+          name: p.name.slice(0, 80),
+          targetScope: p.targetScope,
+          minPostureScore: Math.max(0, Math.min(100, Math.round(p.minPostureScore))),
+          stepUpRiskThreshold: Math.max(5, Math.min(95, Math.round(p.stepUpRiskThreshold))),
+          denyRiskThreshold: Math.max(10, Math.min(100, Math.round(p.denyRiskThreshold))),
+          enabled: Boolean(p.enabled),
+          updatedAt: serverTimestamp(),
+        });
+        syncedDocs += 1;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, polPath);
+      }
+    }
+
+    for (const a of (params.alerts || []).slice(0, 5)) {
+      const alertId = safeId(a.id);
+      const alertPath = `threatAlerts/${alertId}`;
+      try {
+        const alertRef = doc(db, 'threatAlerts', alertId);
+        const snap = await getDoc(alertRef);
+        if (!snap.exists() && a.status === 'open') {
+          await setDoc(alertRef, {
+            alertId,
+            category: a.category,
+            severity: a.severity,
+            title: a.title.slice(0, 140),
+            status: 'open',
+            detectedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          syncedDocs += 1;
+        } else if (snap.exists() && snap.data().status !== a.status) {
+          await updateDoc(alertRef, {
+            status: a.status,
+            updatedAt: serverTimestamp(),
+          });
+          syncedDocs += 1;
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, alertPath);
+      }
+    }
+  }
+
+  return {
+    syncedAt: Date.now(),
+    syncedDocs,
+    mode: 'cloud',
+    detail: `Mirrored ${syncedDocs} record(s) to Cloud Firestore.`,
+  };
+}
+
